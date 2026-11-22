@@ -1,16 +1,30 @@
-QT -= gui
+# uPack - builds the payload of a uSFX package (encrypted zip or full .exe).
+#
+# Console application, QtCore only.
 
+TEMPLATE = app
+TARGET = uPack
+VERSION = 1.1.0.0
+
+QT -= gui
+QT += core
 CONFIG += c++11 console
 CONFIG -= app_bundle
 
-SOURCES += main.cpp
+# Console output and diagnostics are UTF-8 (see SetConsoleOutputCP in main.cpp).
+msvc: QMAKE_CXXFLAGS += /utf-8
 
+SOURCES += \
+    main.cpp
+
+HEADERS += \
+    $$PWD/../common/ufsx_common.h
+
+INCLUDEPATH += $$PWD/../common
 INCLUDEPATH += $$PWD/../quazip
-
 INCLUDEPATH += $$[QT_INSTALL_HEADERS]/QtZlib
 include($$PWD/../quazip/quazip.pri)
-DEFINES += QT_DDEPRECATED_WARNINGS QUAZIP_STATIC
-
+DEFINES += QUAZIP_STATIC
 
 CONFIG(debug, release|debug){
     DESTDIR = $$PWD/../debug

@@ -1,7 +1,19 @@
+# build trees
 .vscode/
+.vs/
+build/
+build-*/
 debug/
 release/
-build/
-*.stash
-*.user
 Makefile*
+*.obj
+*.pdb
+*.ilk
+*.exp
+*.lib
+*.log
+*.user
+*.stash
+
+# uPack intermediates
+*.payload.tmp
