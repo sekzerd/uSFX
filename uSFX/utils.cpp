@@ -1,111 +1,160 @@
 #include "utils.h"
 
-#include <QDateTime>
-#include <QFileInfo>
-#include <QDir>
-#include <QFile>
-#include <QMutex>
+#include "ufsx_text.h"
 
-#include <QUuid>
-#include <QtDebug>
-#include <QtGlobal>
+#include <algorithm>
+#include <cstdint>
+#include <filesystem>
+#include <system_error>
+#include <vector>
 
-#ifdef Q_OS_WIN
-#  ifndef WIN32_LEAN_AND_MEAN
-#    define WIN32_LEAN_AND_MEAN
-#  endif
-#  ifndef NOMINMAX
-#    define NOMINMAX
-#  endif
-#  include <windows.h>
-#endif
+namespace ufsx {
 
 namespace {
 
-// The log is only a diagnostic aid; keep it small.
-constexpr qint64 kLogLimit = 256 * 1024;
-
-// Single sink for all logging.  Never call qDebug()/qWarning() from in here:
-// the default handler would re-enter this function and recurse until the stack
-// blows up (the previous implementation did exactly that in debug builds).
-void logHandler(QtMsgType type, const QMessageLogContext &context, const QString &msg) {
-    const char *level = "Debug";
-    switch (type) {
-    case QtDebugMsg:    level = "Debug";    break;
-    case QtInfoMsg:     level = "Info";     break;
-    case QtWarningMsg:  level = "Warning";  break;
-    case QtCriticalMsg: level = "Critical"; break;
-    case QtFatalMsg:    level = "Fatal";    break;
+std::wstring temporaryBase() {
+    std::vector<wchar_t> buffer(MAX_PATH + 1);
+    for (;;) {
+        const DWORD length = ::GetTempPathW(static_cast<DWORD>(buffer.size()), buffer.data());
+        if (length == 0) {
+            return L".";
+        }
+        if (length < buffer.size()) {
+            return std::wstring(buffer.data(), length);
+        }
+        buffer.resize(static_cast<std::size_t>(length) + 1);
     }
+}
 
-    QString line = QStringLiteral("[%1] %2 %3")
-                       .arg(level)
-                       .arg(QDateTime::currentDateTime().toString(QStringLiteral("yyyy-MM-dd hh:mm:ss.zzz")))
-                       .arg(msg);
-    if (context.file) {
-        line += QStringLiteral(" (%1:%2)").arg(context.file).arg(context.line);
+std::wstring randomSuffix() {
+    static const wchar_t kDigits[] = L"0123456789abcdef";
+    std::wstring suffix;
+    suffix.reserve(8);
+    const std::uint64_t seed = ::GetTickCount64() ^ (static_cast<std::uint64_t>(::GetCurrentProcessId()) << 17);
+    std::uint64_t state = seed | 1;
+    for (int i = 0; i < 8; ++i) {
+        // xorshift64* keeps this dependency free and is random enough for a
+        // directory name inside %TEMP%.
+        state ^= state << 13;
+        state ^= state >> 7;
+        state ^= state << 17;
+        suffix.push_back(kDigits[state & 0xF]);
     }
-
-#ifdef Q_OS_WIN
-    // A windowed (console-less) process can only be observed through the
-    // debugger channel; that is the cheap, allocation-light path for release.
-    OutputDebugStringW(reinterpret_cast<const wchar_t *>(line.utf16()));
-    OutputDebugStringW(L"\n");
-#endif
-
-    // Both builds also keep a log next to the extracted payload: the stub is a
-    // windowed binary, so a failed run otherwise leaves nothing behind to look
-    // at.  It is truncated once it grows past kLogLimit so it cannot grow
-    // without bound on a machine that runs the installer often.
-    static QMutex mutex;
-    QMutexLocker locker(&mutex);
-    const QString logPath = QDir(QDir::tempPath()).filePath(QStringLiteral("uSFX.log"));
-    const bool truncate = QFileInfo(logPath).size() > kLogLimit;
-    QFile file(logPath);
-    if (file.open(QIODevice::WriteOnly | (truncate ? QIODevice::Truncate : QIODevice::Append) | QIODevice::Text)) {
-        file.write(line.toUtf8());
-        file.write("\n");
-    }
+    return suffix;
 }
 
 } // namespace
 
-namespace ufsx {
+bool createTemporaryDirectory(std::wstring *path, std::string *error) {
+    const std::wstring base = temporaryBase();
+    for (int attempt = 0; attempt < 64; ++attempt) {
+        std::wstring candidate = base;
+        if (!candidate.empty() && candidate.back() != L'\\' && candidate.back() != L'/') {
+            candidate.push_back(L'\\');
+        }
+        candidate += L"uSFX-";
+        candidate += randomSuffix();
 
-void installMessageHandler() {
-    qInstallMessageHandler(logHandler);
-}
-
-void showMessage(const QString &text, bool isError) {
-#ifdef Q_OS_WIN
-    // Unattended runs (CI, scripted deployment) opt out with UFSX_NO_UI=1;
-    // a modal dialog would otherwise block a windowed process forever.
-    if (qEnvironmentVariableIsSet("UFSX_NO_UI")) {
-        return;
+        if (::CreateDirectoryW(candidate.c_str(), nullptr) != 0) {
+            *path = candidate;
+            return true;
+        }
+        const DWORD code = ::GetLastError();
+        if (code != ERROR_ALREADY_EXISTS) {
+            *error = "Cannot create a temporary directory under " + wideToUtf8(base) + ": " +
+                     win32ErrorMessage(code) + ".";
+            return false;
+        }
     }
-    MessageBoxW(nullptr, reinterpret_cast<const wchar_t *>(text.utf16()), L"uSFX",
-                isError ? (MB_OK | MB_ICONERROR | MB_TOPMOST)
-                        : (MB_OK | MB_ICONINFORMATION | MB_TOPMOST));
-#else
-    Q_UNUSED(text)
-    Q_UNUSED(isError)
-#endif
+    *error = "Cannot create a temporary directory under " + wideToUtf8(base) + ".";
+    return false;
 }
 
-QString randomSuffix() {
-    return QUuid::createUuid().toString().remove(QLatin1Char('{')).remove(QLatin1Char('}'));
+void removeTreeBestEffort(const std::wstring &path) {
+    std::error_code ec;
+    std::filesystem::remove_all(std::filesystem::path(path), ec);
+    (void)ec; // deliberately ignored, see utils.h
 }
 
-QString workDirPath(const QString &suffix) {
-    return QDir(QDir::tempPath()).filePath(QStringLiteral("uSFX_") + suffix);
+std::wstring quoteArgument(std::wstring_view argument) {
+    if (!argument.empty() && argument.find_first_of(L" \t\n\v\"") == std::wstring_view::npos) {
+        return std::wstring(argument);
+    }
+    std::wstring out;
+    out.push_back(L'"');
+    for (std::size_t i = 0; i < argument.size(); ++i) {
+        std::size_t backslashes = 0;
+        while (i < argument.size() && argument[i] == L'\\') {
+            ++i;
+            ++backslashes;
+        }
+        if (i == argument.size()) {
+            // Trailing backslashes must be doubled, otherwise they escape the
+            // closing quote.
+            out.append(backslashes * 2, L'\\');
+            break;
+        }
+        if (argument[i] == L'"') {
+            out.append(backslashes * 2 + 1, L'\\');
+            out.push_back(L'"');
+        } else {
+            out.append(backslashes, L'\\');
+            out.push_back(argument[i]);
+        }
+    }
+    out.push_back(L'"');
+    return out;
 }
 
-bool ensureWorkDir(const QString &suffix) {
-    return QDir().mkpath(workDirPath(suffix));
+ProcessResult runProgram(const std::wstring &commandLine, const std::wstring &workingDirectory,
+                         const std::wstring &subject) {
+    ProcessResult result;
+
+    std::wstring line = commandLine;
+    line.push_back(L'\0');
+    std::vector<wchar_t> mutableLine(line.begin(), line.end());
+
+    STARTUPINFOW startup = {};
+    startup.cb = sizeof(startup);
+    PROCESS_INFORMATION process = {};
+
+    if (::CreateProcessW(nullptr, mutableLine.data(), nullptr, nullptr, FALSE, 0, nullptr,
+                         workingDirectory.empty() ? nullptr : workingDirectory.c_str(), &startup,
+                         &process) == 0) {
+        result.error = "Cannot start the entry program: " +
+                       win32ErrorMessage(::GetLastError(), subject) + ".";
+        return result;
+    }
+
+    ::CloseHandle(process.hThread);
+    result.started = true;
+    ::WaitForSingleObject(process.hProcess, INFINITE);
+    if (::GetExitCodeProcess(process.hProcess, &result.exitCode) == 0) {
+        result.error = "Cannot read the exit code of the entry program: " +
+                       win32ErrorMessage(::GetLastError()) + ".";
+    }
+    ::CloseHandle(process.hProcess);
+    return result;
 }
 
-bool removeWorkDir(const QString &suffix) {
-    return QDir(workDirPath(suffix)).removeRecursively();
+bool selfPath(std::wstring *path, std::string *error) {
+    std::vector<wchar_t> buffer(512);
+    for (;;) {
+        const DWORD length = ::GetModuleFileNameW(nullptr, buffer.data(), static_cast<DWORD>(buffer.size()));
+        if (length == 0) {
+            *error = "Cannot locate this executable: " + win32ErrorMessage(::GetLastError()) + ".";
+            return false;
+        }
+        if (length < buffer.size()) {
+            *path = std::wstring(buffer.data(), length);
+            return true;
+        }
+        if (buffer.size() >= 32768) {
+            *error = "The path of this executable is too long.";
+            return false;
+        }
+        buffer.resize(buffer.size() * 2);
+    }
 }
 
 } // namespace ufsx

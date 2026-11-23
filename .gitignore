@@ -17,3 +17,5 @@ Makefile*
 
 # uPack intermediates
 *.payload.tmp
+
+.xmake/

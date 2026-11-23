@@ -8,7 +8,9 @@ the configured entry program, and cleans everything up once that program exits. 
 portable-app distribution, single-file installers, and small standalone programs that should not
 ship a separate zip alongside them.
 
-Windows only, Qt 5 + MSVC with Qt linked statically, so **the packages it builds need no Qt DLLs**.
+Windows only, **no Qt and no third-party runtime**: C++17 standard library where it can, Win32 API
+where it cannot, and a vendored zlib 1.3.1 compiled straight into both executables, so the tools
+themselves and the packages they build need no external DLL.
 
 ## Components
 
@@ -16,8 +18,16 @@ Windows only, Qt 5 + MSVC with Qt linked statically, so **the packages it builds
 | --- | --- | --- |
 | `uPack` | Packer (command line): directory → zip → invert every byte → append to the stub | `release/uPack.exe` |
 | `uSFX` | Self-extracting stub: scans itself, unpacks, runs the entry program, cleans up | `release/uSFX.exe` |
-| `quazip/` | QuaZip archive library bundled with the repo (zip read/write) | static library (compiled from source) |
-| `common/ufsx_common.h` | Shared container constants, exit codes, byte inversion, path validation | header only |
+| `third_party/zlib/` | Vendored zlib 1.3.1 core sources (deflate / inflate / crc32), public domain | static library |
+| `third_party/minizip/` | Upstream `zip.c`, `unzip.c`, `ioapi.c` from zlib's `contrib/minizip` | static library |
+| `common/ufsx_common.h` | Container constants, exit codes, byte inversion, path validation | header only |
+| `common/ufsx_archive.{h,cpp}` | Thin C++ wrapper over minizip; UTF-16 file paths, UTF-8 entry names | linked into both tools |
+| `common/ufsx_text.h` | UTF-8 ↔ UTF-16 conversion and Win32 error text | header only |
+| `common/ufsx_win.h` | The single place `windows.h` is included (with the usual lean-and-mean macros) | header only |
+
+The zip container layer is minizip's C code (`zip.c` / `unzip.c`, the same files QuaZip wrapped),
+called through `common/ufsx_archive.cpp`. QuaZip itself is gone: no `QFile`, no `QTextCodec`, no
+`QSettings`.
 
 ## How it works
 
@@ -42,7 +52,8 @@ entry="setup.exe"\r\n
 
 - Both markers also appear inside the stub's own `.rdata`, so the stub only accepts a position
   where the `START` marker is immediately followed by the `[app]` section header and never
-  matches its own string constants. CRLF and LF both work.
+  matches its own string constants. CRLF and LF both work, and leading CR/LF after the end marker
+  is skipped.
 - Everything after the end marker is the payload: a standard zip whose bytes have each been
   replaced by `0xFF - b`.
 - **The inversion is obfuscation, not encryption.** Anyone can undo it; the only purpose is to
@@ -53,29 +64,27 @@ entry="setup.exe"\r\n
 
 ## Build
 
-Requires the Qt 5.14.2 static libraries plus MSVC (Qt 6 will not work: the bundled QuaZip 0.9
-depends on `QTextCodec`, an API removed in Qt 6).
+Requires MSVC and [xmake](https://xmake.io) — that is all. No Qt, no vcpkg, no external archives.
 
 ```bat
-call "D:\SDK\VisualStudio\18C\VC\Auxiliary\Build\vcvars64.bat"
-mkdir build-base && cd build-base
-"D:\SDK\Qt\toolchain\qt_5.14.2_static_x64_MSVC2026\bin\qmake.exe" ..\uSFX.pro
-nmake
+cd /d E:\Code\Cpp\uSFX
+xmake f -p windows -a x64 --toolchain=msvc
+xmake build
 ```
 
-- The root `uSFX.pro` is `TEMPLATE = subdirs` and builds both the `uPack` and `uSFX` subprojects
-  in one run.
-- Build output goes to `release/` at the repo root (`DESTDIR`) and intermediate files to
-  `build-base/`; both are in `.gitignore`. Seeing `release/` and `debug/` directories at the root
-  is normal.
-- The sources are plain ASCII English now, but `.pro` still sets `QMAKE_CXXFLAGS += /utf-8`.
-  Keeping it means any non-ASCII literal added later is parsed correctly; without it MSVC reads
-  the sources in the local code page (936) and fails with
-  `C2001: newline in character constant`.
-- `uPack` also calls `SetConsoleOutputCP(CP_UTF8)`, so non-ASCII text in console output (a
-  Chinese directory name, for instance) is not garbled.
-- The static Qt libraries require the `/MT` runtime (otherwise `LNK2038: mismatch detected for
-  'RuntimeLibrary'`); qmake's default configuration already does this.
+- `xmake` compiles zlib and minizip as static libraries, then links `uPack` and `uSFX` against
+  them; both binaries are copied to `release\` after every build so `pack.bat` finds them.
+- The platform and toolchain must be given explicitly when configuring: on a machine with a
+  MinGW/MSYS toolchain in `PATH`, xmake otherwise guesses `msys` and fails with
+  `toolchain not found!`.
+- Targets are plain C++17 (`set_languages("c++17")`); the C sources in `third_party` are built as
+  C17. `set_encodings("utf-8")` keeps MSVC from reading the sources in the local code page.
+- `uPack` and `uSFX` also call `SetConsoleOutputCP(CP_UTF8)`, so non-ASCII text in console output
+  (a Chinese directory name, for instance) is not garbled.
+- `set_runtimes("MT")` links the MSVC runtime statically into all three targets (zlib, minizip and
+  the tools). Without it a package would need `VCRUNTIME140.dll` on the machine that runs it,
+  which contradicts the point of a single-file executable; `dumpbin /dependents` on the built
+  binaries shows only `SHELL32.dll` and `KERNEL32.dll`.
 
 ## Packing
 
@@ -90,8 +99,8 @@ uPack --sfx <stub.exe> --entry <name> <output.exe> <input> [--keep-zip]
 | --- | --- |
 | `<input>` | directory to pack (recursive, relative paths preserved) or a single file |
 | `<output>` | output file, overwritten if it already exists |
-| `--sfx <stub.exe>` | append the payload to the self-extracting stub (that is, `release/uSFX.exe`) |
-| `--entry <name>` | program to launch after unpacking, relative to the payload root, e.g. `setup.exe` or `bin/app.exe` |
+| `--sfx <stub.exe>` | append the payload to the self-extracting stub (that is, `release\uSFX.exe`) |
+| `--entry <name>` | program to launch after unpacking, relative to the payload root, e.g. `setup.exe` or `bin/app.exe`; it must exist inside the payload |
 | `--keep-zip` | keep the intermediate zip in `--sfx` mode; the file is `<output>.payload.tmp` |
 | `-q, --quiet` | print errors only |
 | `-h, --help` / `-v, --version` | help / version |
@@ -108,17 +117,19 @@ release\uPack.exe -q --sfx release\uSFX.exe --entry setup.exe dist\MySetup.exe d
 On success the output looks like:
 
 ```
-Created self-extracting program: dist\MySetup.exe (payload 436 B, 0.02 s)
+Created self-extracting program: dist\MySetup.exe (payload 551 B, 0.01 s)
+  entry program: setup.exe
+  file size: 396.1 KiB
 ```
 
 ### pack.bat
 
 `pack.bat` in the repo root is a thin wrapper around that command; it looks for `uPack.exe` /
-`uSFX.exe` in `release\`, `build\release\`, or the directory named by `%UFSX_BIN%`:
+`uSFX.exe` in `%UFSX_BIN%`, `release\`, or `build\release\`:
 
 ```bat
 pack.bat <payload_dir> <output.exe> <entry>
-pack.bat dist setup.exe setup.exe
+pack.bat dist dist\MySetup.exe setup.exe
 ```
 
 ### Legacy layout
@@ -135,7 +146,8 @@ them.
 | `[app] entry` | entry program, must be a path inside the payload (no `..`, `C:\...` or `\...`) |
 
 An `entry` ending in `.bat` / `.cmd` is run through `cmd.exe /c`; anything else is started
-directly.
+directly. The parser is a small hand-written INI reader in `common/ufsx_common.h` — section names
+are matched case-insensitively, values may be quoted or bare.
 
 The config block is plain-text INI and stays editable after packing, so **the stub validates
 `entry` again on its own**: a package that breaks the relative-path rule is refused (exit code 1),
@@ -143,25 +155,29 @@ which means editing the config block cannot make the package run a program outsi
 
 ## Runtime behavior
 
+```
+setup.exe [-q] [--keep]
+```
+
 1. Scan its own file for the config block (256 KiB chunks with overlapping boundaries so a marker
-   is never cut in half);
-2. Parse the config block with `QSettings` and read `entry`;
-3. Stream-decode the bytes after the marker into `payload.zip`;
-4. Extract with QuaZip into `%TEMP%\uSFX_<uuid>` (a fresh directory per run, so runs never collide);
-5. Launch the entry program with that directory as its CWD and wait for it to finish;
-6. Delete the work directory and return the entry program's exit code.
+   is never cut in half, up to 64 KiB of config text);
+2. Parse the config block and read `entry`;
+3. Stream-decode the bytes after the marker into `payload.zip` in the work directory (4 MiB chunks);
+4. Verify the decoded head really is an inverted zip local-header signature (`PK\x03\x04`);
+5. Extract with minizip into `%TEMP%\uSFX-<random>` (a fresh directory per run, so runs never
+   collide), re-checking every entry name against `isSafeRelativePath()`;
+6. Launch the entry program with that directory as its CWD and wait for it to finish;
+7. Delete the work directory (unless `--keep`) and return the stub's own exit code.
 
-Any failed step shows a message box first (it can be turned off with an environment variable) and
-then cleans up the work directory.
-
-| Environment variable | Effect |
+| Stub option | Effect |
 | --- | --- |
-| `UFSX_NO_UI=1` | no message boxes; meant for CI / unattended runs, combine with exit codes |
-| `UFSX_KEEP_WORKDIR=1` | keep the work directory for debugging (by default it is always deleted) |
+| `-q, --quiet, --silent` | errors only; meant for CI / unattended runs, combine with exit codes |
+| `--keep` | keep the extraction directory even after a successful run (debugging) |
 
-Log: `%TEMP%\uSFX.log`, truncated automatically past 256 KiB. Release builds write it too — the
-stub is a windowed program, so a failed run with no log leaves no clue at all. The log also goes
-to `OutputDebugString`, which DebugView can show.
+The stub is a console program: it prints the version, the entry program and the extraction
+directory before starting the entry, then `finished in <seconds>`. When the entry cannot be started
+or exits non-zero the work directory is **always** kept (regardless of `--keep`) and its path is
+printed, so a failed install can be inspected; delete `%TEMP%\uSFX-*` yourself once you are done.
 
 ## Exit codes
 
@@ -172,18 +188,21 @@ The stub and the packer share one set of codes (see `common/ufsx_common.h`):
 | 0 | `ExitOk` | success |
 | 1 | `ExitInvalidInput` | stub: config block missing or corrupted, or an illegal entry path<br>uPack: bad command-line arguments |
 | 2 | `ExitNoWorkDir` | cannot create the work directory (permissions or disk space) |
-| 3 | `ExitUnpackFailed` | stub: the payload cannot be written or decoded<br>uPack: compression / inversion / write failed |
+| 3 | `ExitUnpackFailed` | stub: the payload cannot be read, decoded or written<br>uPack: compression / inversion / write failed |
 | 4 | `ExitExtractFailed` | the payload cannot be extracted (corrupted, truncated, out of space) |
 | 5 | `ExitEntryFailed` | entry program missing, cannot start, or crashed |
 
-When the entry program exits normally **its own exit code is returned unchanged**, so any value
-outside `0`–`5` (or one that collides with the table above) comes from the program that was
-launched and does not mean the stub failed: an entry returning `7` makes the package return `7`.
+The success of the package is the success of the entry program: a zero exit code is success, and
+`3010` (reboot required) / `1641` (reboot initiated) count as success too, because that is what
+installers return after scheduling a restart. Any other exit code makes the stub print
+`<entry> exited with code <n>` and return `5` (`ExitEntryFailed`), so a caller only needs to know
+whether the install worked. The entry's own code therefore does not leak into the package's
+return value; read the printed message when the number matters.
 
 ## Security notes
 
-- Extraction is confined to `%TEMP%\uSFX_<uuid>`; QuaZip's `extractDir` skips path-traversal
-  entries.
+- Extraction is confined to `%TEMP%\uSFX-<random>`; `ZipReader` refuses entries that are absolute,
+  contain `..`, or start at a drive root, in addition to the stub's own `entry` check.
 - The entry program is checked twice by `isSafeRelativePath()` (`uPack` refuses to build it, the
   stub refuses to run it).
 - The payload is not encrypted; do not rely on it to keep data secret. Encrypt the outer layer
@@ -194,17 +213,18 @@ launched and does not mean the stub failed: an entry returning `7` makes the pac
 ```
 uSFX/
 ├── common/ufsx_common.h          shared constants and helpers (container, exit codes, inversion, paths)
+├── common/ufsx_archive.h/.cpp    minizip wrapper: zip writing and extraction
+├── common/ufsx_text.h            UTF-8 / UTF-16 conversion, Win32 error text
+├── common/ufsx_win.h             windows.h include point
 ├── uPack/main.cpp                packer
-├── uPack/uPack.pro
 ├── uSFX/main.cpp                 stub: scan / decode / extract / run / cleanup
-├── uSFX/utils.h
-├── uSFX/utils.cpp                logging, message boxes, work directory
-├── uSFX/uSFX.pro
+├── uSFX/utils.h/.cpp             work directory, process launch, path helpers
 ├── uSFX/icon.ico
-├── quazip/                       bundled QuaZip
+├── third_party/zlib/             vendored zlib 1.3.1 core
+├── third_party/minizip/          zip.c / unzip.c / ioapi.c from zlib contrib
+├── xmake.lua                     build script
 ├── pack.bat                      packing wrapper script
-├── config.txt                    sample config block
-└── uSFX.pro                      subdirs project                              subdirs project
+└── config.txt                    sample config block
 ```
 
 ## Known limitations
@@ -212,10 +232,10 @@ uSFX/
 - A single entry program only; no multi-step install flow and no language-selection UI.
 - The package is neither signed nor integrity-checked; sign it yourself (`signtool`) when you
   distribute it.
-- Compression settings are not tunable (QuaZip defaults to deflate), and encrypted zips or
-  passwords are not supported.
-- Qt is linked statically, so the stub is about 3.4 MB; payload size = compressed contents plus
-  the config block (about 100 B).
+- Compression settings are not tunable (deflate with minizip's default level), and encrypted zips
+  or passwords are not supported.
+- The stub is roughly 395 KiB (404,992 bytes with the default MSVC build); payload size =
+  compressed contents plus the config block (about 100 B).
 - The work directory must exist while the entry program runs, so the stub waits until it exits.
   If the entry spawns background processes and returns immediately, cleanup deletes files those
   processes still use (in that case the entry has to keep them alive itself).

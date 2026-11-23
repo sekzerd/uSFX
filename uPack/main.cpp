@@ -1,44 +1,29 @@
 #include "ufsx_common.h"
+#include "ufsx_text.h"
+#include "ufsx_win.h"
+#include "ufsx_archive.h"
 
-#include "quazip/JlCompress.h"
-
-#include <QCoreApplication>
-#include <QDir>
-#include <QElapsedTimer>
-#include <QFile>
-#include <QFileInfo>
-#include <QSettings>
-#include <QStringList>
-#include <QUuid>
-#include <QtDebug>
-
+#include <algorithm>
+#include <chrono>
 #include <cstdio>
-
-#ifdef Q_OS_WIN
-#  define WIN32_LEAN_AND_MEAN
-#  define NOMINMAX
-#  include <windows.h>
-#endif
+#include <filesystem>
+#include <fstream>
+#include <string>
+#include <vector>
 
 // uPack - builds the payload of a uSFX package.
 //
-//   uPack <output.zip> <input>                              encrypted zip only
-//   uPack --sfx <stub.exe> --entry <name> <output.exe> <input>   self-extracting exe
+//   uPack <output.zip> <input>                                    payload zip only
+//   uPack --sfx <stub.exe> --entry <name> <output.exe> <input>    self-extracting exe
 //
-// The input maybe a directory (packed recursively, names relative to it) or a
+// The input may be a directory (packed recursively, names relative to it) or a
 // single file (stored under its base name).
 
 namespace {
 
-constexpr qint64 kCipherChunk = 8 * 1024 * 1024; // window used by the cipher pass
+namespace fs = std::filesystem;
 
-// printf gets UTF-8 bytes here: qPrintable() emits the ANSI code page, which
-// mangles every non-ASCII message once the console is switched to UTF-8.
-// Returns a value (not a pointer into a temporary) so the buffer lives until the
-// end of the printf statement that consumes it.
-QByteArray utf8(const QString &text) {
-    return text.toUtf8();
-}
+constexpr std::size_t kIoChunk = 8 * 1024 * 1024; // cipher / copy window
 
 void printUsage() {
     std::printf(
@@ -61,155 +46,47 @@ void printUsage() {
         "  -q, --quiet        print errors only\n"
         "  -h, --help         show this help\n"
         "  -v, --version      show the version\n",
-        ufsx::kVersion);
+        std::string(ufsx::kVersion).c_str());
 }
 
-// Makes a user supplied path absolute against the current directory.  The
-// previous version resolved everything against applicationDirPath(), which made
-// `uPack out.zip .` unusable from a build tree.
-QString absolutePath(const QString &path) {
-    return QDir::cleanPath(QDir::current().absoluteFilePath(path));
+// Command line as UTF-8.  Windows hands us UTF-16, which is what the file APIs
+// ultimately want; the project converts once here instead of everywhere else.
+std::vector<std::string> commandLineArguments() {
+    int count = 0;
+    LPWSTR *args = ::CommandLineToArgvW(::GetCommandLineW(), &count);
+    std::vector<std::string> out;
+    if (args == nullptr) {
+        return out;
+    }
+    out.reserve(static_cast<std::size_t>(count));
+    for (int i = 0; i < count; ++i) {
+        out.push_back(ufsx::wideToUtf8(args[i]));
+    }
+    ::LocalFree(args);
+    return out;
 }
 
-// Compresses `input` (file or directory) into `zipPath`.
-bool compressInto(const QString &zipPath, const QString &input, QString *error) {
-    const QFileInfo info(input);
-    if (!info.exists()) {
-        *error = QStringLiteral("Input does not exist: %1").arg(input);
-        return false;
+// Makes a user supplied path absolute against the current directory and
+// collapses "." and ".." segments.
+fs::path absolutePath(std::string_view text) {
+    fs::path path(ufsx::utf8ToWide(text));
+    if (path.is_relative()) {
+        path = fs::current_path() / path;
     }
-    const bool ok = info.isDir() ? JlCompress::compressDir(zipPath, input, true)
-                                 : JlCompress::compressFile(zipPath, input);
-    if (!ok) {
-        *error = QStringLiteral("Compression failed: %1 (target %2)").arg(input, zipPath);
-        return false;
-    }
-    return true;
+    return path.lexically_normal();
 }
 
-// Applies the bytewise NOT to `path` in place, one chunk at a time.
-bool encryptInPlace(const QString &path, QString *error) {
-    QFile file(path);
-    if (!file.open(QIODevice::ReadWrite)) {
-        *error = QStringLiteral("Cannot open %1: %2").arg(path, file.errorString());
-        return false;
-    }
-    const qint64 size = file.size();
-    for (qint64 pos = 0; pos < size;) {
-        const qint64 window = qMin<qint64>(kCipherChunk, size - pos);
-        if (!file.seek(pos)) {
-            *error = QStringLiteral("Cannot seek in %1 (offset %2)").arg(path).arg(pos);
-            return false;
+std::string nativeText(const fs::path &path) {
+    std::wstring wide = path.wstring();
+    for (wchar_t &ch : wide) {
+        if (ch == L'/') {
+            ch = L'\\';
         }
-        QByteArray chunk = file.read(window);
-        if (chunk.size() != window) {
-            *error = QStringLiteral("Cannot read %1: %2").arg(path, file.errorString());
-            return false;
-        }
-        ufsx::invertBytes(chunk.data(), chunk.size());
-        if (!file.seek(pos) || file.write(chunk) != chunk.size()) {
-            *error = QStringLiteral("Cannot write %1: %2").arg(path, file.errorString());
-            return false;
-        }
-        pos += window;
     }
-    if (!file.flush()) {
-        *error = QStringLiteral("Cannot flush %1: %2").arg(path, file.errorString());
-        return false;
-    }
-    return true;
+    return ufsx::wideToUtf8(wide);
 }
 
-// Writes the config block.  Using QSettings instead of hand-rolled formatting
-// keeps the escaping rules identical to the ones the stub parses with.
-QByteArray configBlock(const QString &entry, QString *error) {
-    // A plain UUID-named file, not a QTemporaryFile: QSettings writes through
-    // QSaveFile (temp file + rename), and renaming onto a path that a
-    // QTemporaryFile has created fails with AccessError on Windows.
-    const QString iniPath = QDir(QDir::tempPath()).filePath(
-        QStringLiteral("uPack-") + QUuid::createUuid().toString().mid(1, 36) + QStringLiteral(".ini"));
-    struct RemoveGuard {
-        QString path;
-        ~RemoveGuard() { QFile::remove(path); }
-    } guard{iniPath};
-    {
-        QSettings settings(iniPath, QSettings::IniFormat);
-#if QT_VERSION < QT_VERSION_CHECK(6, 0, 0)
-        settings.setIniCodec("UTF-8");
-#endif
-        settings.setValue(QLatin1String(ufsx::kEntryKey), entry);
-        settings.sync();
-        if (settings.status() != QSettings::NoError) {
-            *error = QStringLiteral("Cannot write the temporary config file.");
-            return QByteArray();
-        }
-    }
-    QFile reader(iniPath);
-    if (!reader.open(QIODevice::ReadOnly)) {
-        *error = QStringLiteral("Cannot read the temporary config file.");
-        return QByteArray();
-    }
-    const QByteArray body = reader.readAll();
-    reader.close();
-    if (!body.contains("[app]")) {
-        *error = QStringLiteral("The temporary config file has no [app] section.");
-        return QByteArray();
-    }
-    return QByteArray(ufsx::kSplitFlagStart) + "\r\n" + body + ufsx::kSplitFlagEnd + "\r\n";
-}
-
-// stub.exe + config block + encrypted zip, appended byte by byte.
-bool buildSfx(const QString &stubPath, const QString &outputPath, const QString &payloadPath,
-              const QString &entry, QString *error) {
-    const QFileInfo stub(stubPath);
-    if (!stub.isFile()) {
-        *error = QStringLiteral("stub not found: %1 (build the uSFX project first)").arg(stubPath);
-        return false;
-    }
-    const QByteArray block = configBlock(entry, error);
-    if (block.isEmpty()) {
-        return false;
-    }
-
-    QFile out(outputPath);
-    if (!out.open(QIODevice::WriteOnly | QIODevice::Truncate)) {
-        *error = QStringLiteral("Cannot write %1: %2").arg(outputPath, out.errorString());
-        return false;
-    }
-    const auto appendFile = [&](const QString &path, const QString &what) {
-        QFile in(path);
-        if (!in.open(QIODevice::ReadOnly)) {
-            *error = QStringLiteral("Cannot read %1: %2").arg(path, in.errorString());
-            return false;
-        }
-        while (!in.atEnd()) {
-            const QByteArray chunk = in.read(kCipherChunk);
-            if (chunk.isEmpty() || out.write(chunk) != chunk.size()) {
-                *error = QStringLiteral("Cannot copy %2 into %1").arg(outputPath, what);
-                return false;
-            }
-        }
-        return true;
-    };
-
-    if (!appendFile(stubPath, QStringLiteral("stub"))) {
-        return false;
-    }
-    if (out.write(block) != block.size()) {
-        *error = QStringLiteral("Cannot write the config block: %1").arg(outputPath);
-        return false;
-    }
-    if (!appendFile(payloadPath, QStringLiteral("payload"))) {
-        return false;
-    }
-    if (!out.flush()) {
-        *error = QStringLiteral("Cannot flush %1: %2").arg(outputPath, out.errorString());
-        return false;
-    }
-    return true;
-}
-
-QString humanSize(qint64 bytes) {
+std::string humanSize(std::uint64_t bytes) {
     static const char *units[] = {"B", "KiB", "MiB", "GiB", "TiB"};
     double value = static_cast<double>(bytes);
     int unit = 0;
@@ -217,63 +94,302 @@ QString humanSize(qint64 bytes) {
         value /= 1024.0;
         ++unit;
     }
-    return unit == 0 ? QStringLiteral("%1 %2").arg(bytes).arg(units[unit])
-                     : QStringLiteral("%1 %2").arg(value, 0, 'f', 1).arg(units[unit]);
+    char buffer[64];
+    if (unit == 0) {
+        std::snprintf(buffer, sizeof(buffer), "%llu %s", static_cast<unsigned long long>(bytes),
+                      units[unit]);
+    } else {
+        std::snprintf(buffer, sizeof(buffer), "%.1f %s", value, units[unit]);
+    }
+    return buffer;
+}
+
+// Relative archive name, always with '/' separators and UTF-8 encoded.
+std::string entryNameFor(const fs::path &root, const fs::path &path, bool directory) {
+    fs::path relative = path.lexically_relative(root);
+    std::string name = relative.generic_u8string();
+    std::replace(name.begin(), name.end(), '\\', '/');
+    if (directory && !name.empty() && name.back() != '/') {
+        name.push_back('/');
+    }
+    return name;
+}
+
+struct PackItem {
+    std::string name;
+    fs::path path;
+    bool directory = false;
+};
+
+// Walks `root` in a stable order.  Symlinks are not followed, which keeps the
+// walk from looping on a self-referencing directory.
+bool collectDirectoryItems(const fs::path &root, const fs::path &skipA, const fs::path &skipB,
+                           std::vector<PackItem> &items, std::string *error) {
+    std::error_code ec;
+    fs::recursive_directory_iterator it(root, fs::directory_options::skip_permission_denied, ec);
+    if (ec) {
+        *error = "Cannot read the input directory " + nativeText(root) + ".";
+        return false;
+    }
+    for (; it != fs::recursive_directory_iterator(); it.increment(ec)) {
+        if (ec) {
+            *error = "Cannot read the input directory " + nativeText(root) + ".";
+            return false;
+        }
+        const fs::path path = it->path();
+        if (path == skipA || path == skipB) {
+            continue;
+        }
+        PackItem item;
+        item.path = path;
+        if (it->is_directory(ec)) {
+            if (ec) {
+                // A directory whose status cannot be read is not worth aborting
+                // the whole build for; its files will be reported below.
+                continue;
+            }
+            item.directory = true;
+        } else if (!it->is_regular_file(ec)) {
+            continue; // devices, pipes and symlinks are not packed
+        }
+        item.name = entryNameFor(root, path, item.directory);
+        if (item.name.empty()) {
+            continue;
+        }
+        items.push_back(std::move(item));
+    }
+    std::sort(items.begin(), items.end(),
+              [](const PackItem &lhs, const PackItem &rhs) { return lhs.name < rhs.name; });
+    return true;
+}
+
+bool compressInto(const fs::path &zipPath, const fs::path &input, const fs::path &skipA,
+                  const fs::path &skipB, std::string *error) {
+    std::error_code ec;
+    const fs::file_status status = fs::status(input, ec);
+    if (ec || !fs::exists(status)) {
+        *error = "Input does not exist: " + nativeText(input);
+        return false;
+    }
+
+    ufsx::ZipWriter writer;
+    if (!writer.open(zipPath, error)) {
+        return false;
+    }
+
+    if (fs::is_directory(status)) {
+        std::vector<PackItem> items;
+        if (!collectDirectoryItems(input, skipA, skipB, items, error)) {
+            return false;
+        }
+        for (const PackItem &item : items) {
+            const bool ok = item.directory ? writer.addDirectory(item.name, error)
+                                           : writer.addFile(item.name, item.path, error);
+            if (!ok) {
+                *error = "Compression failed: " + item.name + " (" + *error + ")";
+                return false;
+            }
+        }
+    } else if (fs::is_regular_file(status)) {
+        const std::string name = entryNameFor(input.parent_path(), input, false);
+        if (!writer.addFile(name, input, error)) {
+            *error = "Compression failed: " + name + " (" + *error + ")";
+            return false;
+        }
+    } else {
+        *error = "Input is neither a file nor a directory: " + nativeText(input);
+        return false;
+    }
+
+    if (!writer.close(error)) {
+        return false;
+    }
+    return true;
+}
+
+// Applies the bytewise NOT to `path` in place, one chunk at a time.
+bool invertInPlace(const fs::path &path, std::string *error) {
+    std::error_code ec;
+    const std::uint64_t size = fs::file_size(path, ec);
+    if (ec) {
+        *error = "Cannot open " + nativeText(path) + ".";
+        return false;
+    }
+
+    std::fstream file;
+    file.open(path, std::ios::binary | std::ios::in | std::ios::out);
+    if (!file) {
+        *error = "Cannot open " + nativeText(path) + ".";
+        return false;
+    }
+
+    std::vector<unsigned char> chunk(kIoChunk);
+    for (std::uint64_t pos = 0; pos < size;) {
+        const std::size_t window =
+            static_cast<std::size_t>(std::min<std::uint64_t>(kIoChunk, size - pos));
+        file.seekg(static_cast<std::streamoff>(pos));
+        file.read(reinterpret_cast<char *>(chunk.data()), static_cast<std::streamsize>(window));
+        if (static_cast<std::size_t>(file.gcount()) != window) {
+            *error = "Cannot read " + nativeText(path) + ".";
+            return false;
+        }
+        ufsx::invertBytes(chunk.data(), window);
+        file.seekp(static_cast<std::streamoff>(pos));
+        file.write(reinterpret_cast<const char *>(chunk.data()), static_cast<std::streamsize>(window));
+        if (!file) {
+            *error = "Cannot write " + nativeText(path) + ".";
+            return false;
+        }
+        pos += window;
+    }
+    file.flush();
+    if (!file) {
+        *error = "Cannot flush " + nativeText(path) + ".";
+        return false;
+    }
+    return true;
+}
+
+// Copies one file into `out`, reporting the byte count it moved.
+bool appendFile(const fs::path &source, std::fstream &out, std::string_view what,
+                std::uint64_t *bytes, std::string *error) {
+    std::ifstream in(source, std::ios::binary);
+    if (!in) {
+        *error = "Cannot read " + nativeText(source) + ".";
+        return false;
+    }
+    std::vector<char> chunk(static_cast<std::size_t>(kIoChunk));
+    while (in) {
+        in.read(chunk.data(), static_cast<std::streamsize>(chunk.size()));
+        const std::streamsize got = in.gcount();
+        if (got <= 0) {
+            break;
+        }
+        out.write(chunk.data(), got);
+        if (!out) {
+            *error = "Cannot copy the " + std::string(what) + " into the package.";
+            return false;
+        }
+        if (bytes != nullptr) {
+            *bytes += static_cast<std::uint64_t>(got);
+        }
+    }
+    if (in.bad()) {
+        *error = "Cannot read " + nativeText(source) + ".";
+        return false;
+    }
+    return true;
+}
+
+// Writes `data` in one go, with the same error style as appendFile.
+bool writeBlock(std::fstream &out, std::string_view data, std::string_view what, std::string *error) {
+    out.write(data.data(), static_cast<std::streamsize>(data.size()));
+    if (!out) {
+        *error = "Cannot write the " + std::string(what) + " into the package.";
+        return false;
+    }
+    return true;
+}
+
+// stub.exe + config block + inverted zip.
+bool buildSfx(const fs::path &stubPath, const fs::path &outputPath, const fs::path &payloadPath,
+              std::string_view entry, std::string *error) {
+    std::error_code ec;
+    if (!fs::is_regular_file(stubPath, ec)) {
+        *error = "Stub not found: " + nativeText(stubPath) + " (build the uSFX project first).";
+        return false;
+    }
+
+    const std::string block = ufsx::formatConfigBlock(entry);
+
+    std::fstream out;
+    out.open(outputPath, std::ios::binary | std::ios::out | std::ios::trunc);
+    if (!out) {
+        *error = "Cannot write " + nativeText(outputPath) + ".";
+        return false;
+    }
+
+    bool ok = appendFile(stubPath, out, "stub", nullptr, error) &&
+              writeBlock(out, block, "config block", error) &&
+              appendFile(payloadPath, out, "payload", nullptr, error);
+    if (ok) {
+        out.flush();
+        if (!out) {
+            *error = "Cannot flush " + nativeText(outputPath) + ".";
+            ok = false;
+        }
+    }
+    out.close();
+    return ok;
+}
+
+// True when `path` names `entry` inside `input`, used to fail a typo before a
+// package that only breaks on the user's machine is shipped.
+bool entryExists(const fs::path &input, std::string_view entry) {
+    std::error_code ec;
+    const fs::path entryPath(ufsx::utf8ToWide(entry));
+    if (fs::is_directory(input, ec)) {
+        return fs::exists((input / entryPath).lexically_normal(), ec);
+    }
+    return ufsx::samePathIgnoreCase(input.filename().wstring(), entryPath.filename().wstring());
 }
 
 } // namespace
 
 int main(int argc, char *argv[]) {
-#ifdef Q_OS_WIN
-    // The messages below are UTF-8; make the console render them instead of
-    // falling back to the active ANSI code page.
-    SetConsoleOutputCP(CP_UTF8);
-#endif
-    QCoreApplication app(argc, argv);
+    ::SetConsoleOutputCP(CP_UTF8);
+    (void)argc; // the wide command line is authoritative
+    (void)argv;
 
-    QStringList positional;
-    QString stubPath;
-    QString entry;
+    std::vector<std::string> args = commandLineArguments();
+    if (args.empty()) {
+        std::fprintf(stderr, "uPack: cannot read the command line\n");
+        return ufsx::ExitInvalidInput;
+    }
+
+    std::vector<std::string> positional;
+    std::string stubPath;
+    std::string entry;
     bool quiet = false;
     bool keepZip = false;
 
-    for (int i = 1; i < argc; ++i) {
-        const QString arg = QString::fromLocal8Bit(argv[i]);
-        auto valueFor = [&](const char *option, QString *target) {
-            if (i + 1 >= argc) {
+    for (std::size_t i = 1; i < args.size(); ++i) {
+        const std::string &arg = args[i];
+        auto valueFor = [&](const char *option, std::string *target) {
+            if (i + 1 >= args.size()) {
                 std::fprintf(stderr, "uPack: %s requires a value\n", option);
                 return false;
             }
-            *target = QString::fromLocal8Bit(argv[++i]);
+            *target = args[++i];
             return true;
         };
 
-        if (arg == QLatin1String("-h") || arg == QLatin1String("--help")) {
+        if (arg == "-h" || arg == "--help") {
             printUsage();
             return ufsx::ExitOk;
         }
-        if (arg == QLatin1String("-v") || arg == QLatin1String("--version")) {
-            std::printf("uPack %s\n", ufsx::kVersion);
+        if (arg == "-v" || arg == "--version") {
+            std::printf("uPack %s\n", std::string(ufsx::kVersion).c_str());
             return ufsx::ExitOk;
         }
-        if (arg == QLatin1String("-q") || arg == QLatin1String("--quiet")) {
+        if (arg == "-q" || arg == "--quiet") {
             quiet = true;
-        } else if (arg == QLatin1String("--keep-zip")) {
+        } else if (arg == "--keep-zip") {
             keepZip = true;
-        } else if (arg == QLatin1String("--sfx")) {
+        } else if (arg == "--sfx") {
             if (!valueFor("--sfx", &stubPath)) {
                 return ufsx::ExitInvalidInput;
             }
-        } else if (arg == QLatin1String("--entry")) {
+        } else if (arg == "--entry") {
             if (!valueFor("--entry", &entry)) {
                 return ufsx::ExitInvalidInput;
             }
-        } else if (arg.startsWith(QLatin1Char('-'))) {
-            std::fprintf(stderr, "uPack: unknown option %s\n", argv[i]);
+        } else if (!arg.empty() && arg.front() == '-') {
+            std::fprintf(stderr, "uPack: unknown option %s\n", arg.c_str());
             printUsage();
             return ufsx::ExitInvalidInput;
         } else {
-            positional << arg;
+            positional.push_back(arg);
         }
     }
 
@@ -282,80 +398,91 @@ int main(int argc, char *argv[]) {
         printUsage();
         return ufsx::ExitInvalidInput;
     }
-    const QString outputPath = absolutePath(positional.at(0));
-    const QString inputPath = absolutePath(positional.at(1));
 
-    const bool sfxMode = !stubPath.isEmpty();
-    entry = entry.trimmed();
-    if (sfxMode && entry.isEmpty()) {
+    const fs::path outputPath = absolutePath(positional[0]);
+    const fs::path inputPath = absolutePath(positional[1]);
+    const fs::path stub = stubPath.empty() ? fs::path() : absolutePath(stubPath);
+
+    const bool sfxMode = !stubPath.empty();
+    entry = std::string(ufsx::trimAscii(entry));
+    if (sfxMode && entry.empty()) {
         std::fprintf(stderr, "uPack: --sfx mode requires --entry to name the entry program\n");
         return ufsx::ExitInvalidInput;
     }
     // The stub launches the entry from the extraction directory; an entry that
     // points outside it would let a payload run arbitrary host binaries.
     if (sfxMode && !ufsx::isSafeRelativePath(entry)) {
-        std::fprintf(stderr, "uPack: the entry program must be a relative path inside the payload: %s\n", utf8(entry).constData());
+        std::fprintf(stderr, "uPack: the entry program must be a relative path inside the payload: %s\n",
+                     entry.c_str());
         return ufsx::ExitInvalidInput;
     }
-    if (!sfxMode && (keepZip || !entry.isEmpty())) {
+    if (!sfxMode && (keepZip || !entry.empty())) {
         std::fprintf(stderr, "uPack: --entry / --keep-zip can only be used together with --sfx\n");
         return ufsx::ExitInvalidInput;
     }
-    // A typo in --entry would otherwise ship a package that only fails on the
-    // user's machine, after the stub has already unpacked everything.
-    if (sfxMode) {
-        const QFileInfo inputInfo(inputPath);
-        const bool found = inputInfo.isDir()
-                               ? QFileInfo(inputPath + QLatin1Char('/') + entry).exists()
-                               : (inputInfo.fileName().compare(entry, Qt::CaseInsensitive) == 0);
-        if (!found) {
-            std::fprintf(stderr, "uPack: no such entry program in the input: %s\n", utf8(entry).constData());
-            return ufsx::ExitInvalidInput;
-        }
+
+    // In --sfx mode the inverted archive is an intermediate file next to the
+    // output, which keeps it on the same volume (and cheap to delete).
+    const fs::path zipPath = sfxMode ? fs::path(outputPath.wstring() + L".payload.tmp") : outputPath;
+
+    if (sfxMode && !entryExists(inputPath, entry)) {
+        std::fprintf(stderr, "uPack: no such entry program in the input: %s\n", entry.c_str());
+        return ufsx::ExitInvalidInput;
     }
-    if (outputPath == inputPath) {
-        std::fprintf(stderr, "uPack: output and input must differ: %s\n", utf8(outputPath).constData());
+    if (ufsx::samePathIgnoreCase(outputPath.wstring(), inputPath.wstring()) ||
+        ufsx::samePathIgnoreCase(zipPath.wstring(), inputPath.wstring())) {
+        std::fprintf(stderr, "uPack: output and input must differ: %s\n", nativeText(outputPath).c_str());
+        return ufsx::ExitInvalidInput;
+    }
+    if (sfxMode && ufsx::samePathIgnoreCase(zipPath.wstring(), stub.wstring())) {
+        std::fprintf(stderr, "uPack: the intermediate zip would overwrite the stub: %s\n",
+                     nativeText(zipPath).c_str());
         return ufsx::ExitInvalidInput;
     }
 
-    QElapsedTimer timer;
-    timer.start();
-    QString error;
+    const auto started = std::chrono::steady_clock::now();
+    std::string error;
 
-    // In --sfx mode the encrypted archive is an intermediate file next to the
-    // output, which keeps it on the same volume (and cheap to delete).
-    const QString zipPath = sfxMode ? outputPath + QStringLiteral(".payload.tmp") : outputPath;
-
-    if (!compressInto(zipPath, inputPath, &error) || !encryptInPlace(zipPath, &error)) {
+    if (!compressInto(zipPath, inputPath, outputPath, zipPath, &error) ||
+        !invertInPlace(zipPath, &error)) {
         if (sfxMode) {
-            QFile::remove(zipPath);
+            fs::remove(zipPath);
         }
-        std::fprintf(stderr, "uPack: %s\n", utf8(error).constData());
+        std::fprintf(stderr, "uPack: %s\n", error.c_str());
         return ufsx::ExitUnpackFailed;
     }
-    const qint64 zipSize = QFileInfo(zipPath).size();
+
+    std::error_code sizeError;
+    const std::uint64_t zipSize = fs::file_size(zipPath, sizeError);
+    if (sizeError) {
+        std::fprintf(stderr, "uPack: cannot measure %s.\n", nativeText(zipPath).c_str());
+        return ufsx::ExitUnpackFailed;
+    }
 
     if (sfxMode) {
-        if (!buildSfx(absolutePath(stubPath), outputPath, zipPath, entry.trimmed(), &error)) {
-            QFile::remove(zipPath);
-            std::fprintf(stderr, "uPack: %s\n", utf8(error).constData());
+        if (!buildSfx(stub, outputPath, zipPath, entry, &error)) {
+            fs::remove(zipPath);
+            std::fprintf(stderr, "uPack: %s\n", error.c_str());
             return ufsx::ExitUnpackFailed;
         }
         if (!keepZip) {
-            QFile::remove(zipPath);
+            fs::remove(zipPath);
         }
     }
 
     if (!quiet) {
-        const qint64 finalSize = QFileInfo(sfxMode ? outputPath : zipPath).size();
+        const double seconds =
+            std::chrono::duration<double>(std::chrono::steady_clock::now() - started).count();
+        std::error_code finalError;
+        const std::uint64_t finalSize =
+            fs::file_size(sfxMode ? outputPath : zipPath, finalError);
         std::printf("Created %s %s (payload %s, %.2f s)\n",
                     sfxMode ? "self-extracting program:" : "package:",
-                    utf8(QDir::toNativeSeparators(sfxMode ? outputPath : zipPath)).constData(),
-                    utf8(humanSize(zipSize)).constData(),
-                    timer.elapsed() / 1000.0);
+                    nativeText(sfxMode ? outputPath : zipPath).c_str(),
+                    humanSize(zipSize).c_str(), seconds);
         if (sfxMode) {
-            std::printf("  entry program: %s\n  file size: %s\n", utf8(entry).constData(),
-                        utf8(humanSize(finalSize)).constData());
+            std::printf("  entry program: %s\n  file size: %s\n", entry.c_str(),
+                        finalError ? "?" : humanSize(finalSize).c_str());
         }
     }
     return ufsx::ExitOk;
