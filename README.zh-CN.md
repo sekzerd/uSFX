@@ -1,14 +1,13 @@
 # uSFX
 
-[English](README.md) · [简体中文](README.zh-CN.md) — 本文件是中文版，英文版见 `README.md`。
+[English](README.md) · [简体中文](README.zh-CN.md)
 
 把一个程序或一整棵文件目录打包成单个自解压可执行文件：生成的 `setup.exe` 运行时先把内嵌的
 payload 解到临时目录，再启动配置好的入口程序，等它结束后清理掉一切。适合绿色软件分发、
 单文件安装包，以及不想在旁边再放一个 zip 的小工具。
 
-仅支持 Windows，**不依赖 Qt、也不依赖任何第三方运行时**：能用 C++17 标准库就用标准库，
-标准库没有的用 Win32 API；zlib 1.3.1 源码内置，直接编进两个可执行文件，所以工具本身和它
-生成的安装包都不需要额外 DLL。
+仅支持 Windows C++17
+Win32 API；zlib 1.3.1
 
 ## 组件
 
@@ -125,7 +124,6 @@ pack.bat dist dist\MySetup.exe setup.exe
 
 ### 旧格式
 
-最初的工作流是手工拼接
 （`copy /b uSFX.exe + config.txt + 1.zip output.exe /y`）。这样拼出来的包里没有任何
 `uPack` 产生的东西，当前 stub 仍能正确解析，不必重新打包。
 
@@ -179,44 +177,3 @@ stub 与打包器共用一套码（见 `common/ufsx_common.h`）：
 | 4 | `ExitExtractFailed` | payload 解不出来（损坏、截断、空间不足） |
 | 5 | `ExitEntryFailed` | 入口程序缺失、无法启动或崩溃 |
 
-安装包的成功与否就是入口程序的成功与否：退出码 0 为成功，`3010`（需要重启）和 `1641`
-（已发起重启）也算成功，因为这是安装程序安排重启后的返回值。其它退出码会让 stub 打印
-`<entry> exited with code <n>` 并返回 `5`（`ExitEntryFailed`），调用方只需知道安装有没有
-成功。入口程序自己的退出码不会混进安装包的返回值；需要具体数字时看打印出来的消息。
-
-## 安全说明
-
-- 解包严格限制在 `%TEMP%\uSFX-<random>`；除 stub 自己的 `entry` 校验外，`ZipReader` 还会
-  拒绝绝对路径、含 `..` 或以盘符根开头的条目。
-- 入口程序被 `isSafeRelativePath()` 检查两次（`uPack` 拒绝打包，stub 拒绝运行）。
-- payload 没有加密；不要指望它保守秘密。需要保密就自己加密外层。
-
-## 仓库结构
-
-```
-uSFX/
-├── common/ufsx_common.h         共享常量与辅助函数（容器、退出码、取反、路径）
-├── common/ufsx_archive.h/.cpp   minizip 包装：写 zip 与解包
-├── common/ufsx_text.h           UTF-8 / UTF-16 转换、Win32 错误文本
-├── common/ufsx_win.h            windows.h 包含点
-├── uPack/main.cpp               打包器
-├── uSFX/main.cpp                stub：扫描 / 解码 / 解包 / 运行 / 清理
-├── uSFX/utils.h/.cpp            工作目录、进程启动、路径辅助
-├── uSFX/icon.ico
-├── third_party/zlib/            内置 zlib 1.3.1 核心
-├── third_party/minizip/         来自 zlib contrib 的 zip.c / unzip.c / ioapi.c
-├── xmake.lua                    构建脚本
-├── pack.bat                     打包封装脚本
-└── config.txt                   示例配置块
-```
-
-## 已知限制
-
-- 只有一个入口程序；没有多步安装流程，也没有语言选择界面。
-- 安装包既不签名也不做完整性校验；分发时自己用 `signtool` 签。
-- 压缩参数不可调（minizip 默认级别的 deflate），不支持加密 zip 或密码。
-- stub 约 395 KiB（MSVC 默认构建为 404,992 字节）；payload 大小 = 压缩后内容 + 配置块
-  （约 100 B）。
-- 入口程序运行期间工作目录必须存在，所以 stub 会等它退出。若入口程序拉起后台进程后立刻
-  返回，清理会删掉那些进程仍在用的文件（这种情况要入口程序自己保住它们）。
-- 仅 Windows。
