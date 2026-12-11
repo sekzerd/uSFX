@@ -8,7 +8,7 @@ the configured entry program, and cleans everything up once that program exits. 
 portable-app distribution, single-file installers, and small standalone programs that should not
 ship a separate zip alongside them.
 
-Windows only, **no Qt and no third-party runtime**: C++17 standard library where it can, Win32 API
+Windows only, C++17 standard library where it can, Win32 API
 where it cannot, and a vendored zlib 1.3.1 compiled straight into both executables, so the tools
 themselves and the packages they build need no external DLL.
 
@@ -198,45 +198,3 @@ installers return after scheduling a restart. Any other exit code makes the stub
 `<entry> exited with code <n>` and return `5` (`ExitEntryFailed`), so a caller only needs to know
 whether the install worked. The entry's own code therefore does not leak into the package's
 return value; read the printed message when the number matters.
-
-## Security notes
-
-- Extraction is confined to `%TEMP%\uSFX-<random>`; `ZipReader` refuses entries that are absolute,
-  contain `..`, or start at a drive root, in addition to the stub's own `entry` check.
-- The entry program is checked twice by `isSafeRelativePath()` (`uPack` refuses to build it, the
-  stub refuses to run it).
-- The payload is not encrypted; do not rely on it to keep data secret. Encrypt the outer layer
-  yourself if you need confidentiality.
-
-## Repository layout
-
-```
-uSFX/
-├── common/ufsx_common.h          shared constants and helpers (container, exit codes, inversion, paths)
-├── common/ufsx_archive.h/.cpp    minizip wrapper: zip writing and extraction
-├── common/ufsx_text.h            UTF-8 / UTF-16 conversion, Win32 error text
-├── common/ufsx_win.h             windows.h include point
-├── uPack/main.cpp                packer
-├── uSFX/main.cpp                 stub: scan / decode / extract / run / cleanup
-├── uSFX/utils.h/.cpp             work directory, process launch, path helpers
-├── uSFX/icon.ico
-├── third_party/zlib/             vendored zlib 1.3.1 core
-├── third_party/minizip/          zip.c / unzip.c / ioapi.c from zlib contrib
-├── xmake.lua                     build script
-├── pack.bat                      packing wrapper script
-└── config.txt                    sample config block
-```
-
-## Known limitations
-
-- A single entry program only; no multi-step install flow and no language-selection UI.
-- The package is neither signed nor integrity-checked; sign it yourself (`signtool`) when you
-  distribute it.
-- Compression settings are not tunable (deflate with minizip's default level), and encrypted zips
-  or passwords are not supported.
-- The stub is roughly 395 KiB (404,992 bytes with the default MSVC build); payload size =
-  compressed contents plus the config block (about 100 B).
-- The work directory must exist while the entry program runs, so the stub waits until it exits.
-  If the entry spawns background processes and returns immediately, cleanup deletes files those
-  processes still use (in that case the entry has to keep them alive itself).
-- Windows only.
